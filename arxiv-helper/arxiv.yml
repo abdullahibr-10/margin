@@ -1,0 +1,57 @@
+# Put this file in your PRIVATE sync repository as .github/workflows/arxiv.yml
+# When Margin asks for an arXiv paper, this fetches the PDF and its details.
+name: Fetch arXiv papers
+on:
+  push:
+    paths: ['requests/**']
+permissions:
+  contents: write
+concurrency: arxiv
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch
+        run: |
+          cat > /tmp/fetch.py <<'PY'
+          import json, os, pathlib, re, time, urllib.request, xml.etree.ElementTree as ET
+          API = os.environ.get('ARXIV_API', 'https://export.arxiv.org')
+          def get(url):
+              for wait in (0, 10, 30):
+                  time.sleep(wait + 3)  # arXiv asks for at least 3 seconds between requests
+                  try:
+                      rq = urllib.request.Request(url, headers={'User-Agent': 'margin-personal-paper-reader'})
+                      return urllib.request.urlopen(rq, timeout=90).read()
+                  except Exception as e:
+                      err = e
+              raise err
+          out = pathlib.Path('incoming'); out.mkdir(exist_ok=True)
+          a = '{http://www.w3.org/2005/Atom}'
+          for f in sorted(pathlib.Path('requests').glob('*.txt')):
+              i = f.stem
+              if re.fullmatch(r'\d{4}\.\d{4,5}(v\d+)?', i):
+                  try:
+                      e = ET.fromstring(get(f'{API}/api/query?id_list={i}')).find(a + 'entry')
+                      text = lambda t: ' '.join((e.findtext(a + t) or '').split())
+                      pdf = get(f'{API}/pdf/{i}')
+                      if not pdf.startswith(b'%PDF'): raise ValueError('not a PDF')
+                      meta = {'title': text('title'), 'year': text('published')[:4],
+                              'authors': ', '.join(' '.join(n.text.split()) for n in e.iter(a + 'name'))}
+                      (out / f'{i}.pdf').write_bytes(pdf)
+                      (out / f'{i}.json').write_text(json.dumps(meta))
+                  except Exception as x:
+                      print(i, x); (out / f'{i}.error').write_text(str(x)[:200] or 'failed')
+              f.unlink()
+          PY
+          python3 /tmp/fetch.py
+      - name: Save
+        run: |
+          git config user.name margin
+          git config user.email margin@users.noreply.github.com
+          git add -A requests incoming
+          git diff --cached --quiet && exit 0
+          git commit -m "Fetch arXiv papers"
+          for n in 1 2 3 4 5; do git pull --rebase && git push && exit 0; sleep 3; done
+          exit 1
